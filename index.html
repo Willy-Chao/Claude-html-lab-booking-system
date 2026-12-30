@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>振動台預約平台</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 "Segoe UI","Microsoft JhengHei",sans-serif;color:#111;background:#fff}
+header{position:sticky;top:0;z-index:3;background:#fff;padding:10px 16px;border-bottom:1px solid #ccc;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+h1{font-size:18px;margin:0 12px 0 0}
+button{font:inherit;padding:5px 12px;border:1px solid #777;border-radius:4px;background:#f4f4f4;cursor:pointer}
+button.main{background:#0a7d28;color:#fff;border-color:#0a7d28}
+input,textarea{font:inherit;padding:5px 7px;border:1px solid #999;border-radius:4px;width:100%}
+#status,#range{width:100%}
+#status.warn{color:#b00020;font-weight:bold}
+.wrap{padding:0 16px 24px;overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:1100px}
+th,td{border:1px solid #000;padding:4px 6px;text-align:center}
+th{background:#0f0;font-size:14px}
+td.spec{text-align:left;white-space:pre-wrap;min-width:220px}
+tr.off td{background:#bfbfbf}
+tr.slot{cursor:pointer}
+tr.slot:hover td:not(.day){background:#eaf7ff}
+tr.booked td:not(.day){background:#fff7d6}
+dialog{width:min(560px,94vw);border:1px solid #555;border-radius:8px;padding:18px}
+dialog::backdrop{background:#0006}
+dialog label{display:block;margin-top:9px;font-weight:600}
+dialog label.inline{display:inline;font-weight:normal;margin-right:14px}
+dialog label.inline input{width:auto}
+.actions{margin-top:16px;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+#err{color:#b00020;margin-top:8px}
+</style>
+</head>
+<body>
+<header>
+  <h1>振動台預約平台</h1>
+  <button id="reload">重新整理</button>
+  <button id="export">匯出 CSV</button>
+  <div id="range"></div>
+  <div id="status"></div>
+</header>
+<div class="wrap">
+<table>
+  <thead><tr><th>Week</th><th>Testing Day</th><th>Time</th><th>Team/Owner</th><th>Project</th><th>Client</th><th>System Weight<br>(including fixture)</th><th>Specification</th><th>Testing Axis</th><th>Controller</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+</div>
+
+<dialog id="dlg">
+  <form id="form">
+    <h2 id="dlgTitle" style="margin:0;font-size:16px"></h2>
+    <label>預約人姓名 *<input name="booker" required></label>
+    <label>Team/Owner *<input name="team" required></label>
+    <label>Project *<input name="project" required></label>
+    <label>Client<input name="client"></label>
+    <label>System Weight (including fixture), kg *<input name="weight" type="number" min="0" step="0.1" required></label>
+    <label>Specification<textarea name="spec" rows="3"></textarea></label>
+    <label>Testing Axis *</label>
+    <label class="inline"><input type="checkbox" name="axis" value="X"> X</label>
+    <label class="inline"><input type="checkbox" name="axis" value="Y"> Y</label>
+    <label class="inline"><input type="checkbox" name="axis" value="Z"> Z</label>
+    <label>Controller<input name="controller"></label>
+    <label id="countBox">連續預約時段數（AM/PM 各算 1，自動跳過假日）<input name="count" type="number" min="1" max="30" value="1"></label>
+    <div id="err"></div>
+    <div class="actions">
+      <button type="button" id="del">取消此預約</button>
+      <button type="button" id="close">關閉</button>
+      <button type="submit" class="main">儲存</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+/* ===== 設定（管理者修改這裡）===== */
+const GH_OWNER = "";                 // 你的 GitHub 帳號，例如 "wang123"
+const GH_REPO = "vib-booking-data";  // 存資料的「私人」repo 名稱
+const GH_FILE = "bookings.json";     // 資料檔（第一次預約時自動建立）
+const OPEN_DAYS = 21;                            // 開放今天起幾天內的預約
+const EXTRA_CLOSED = [];                         // 額外停用日，例如 ["2027-01-20"]
+
+/* 內建假日（僅平日），連網時會自動抓最新行事曆 */
+const BUILTIN = "20260101 20260216 20260217 20260218 20260219 20260220 20260227 20260403 20260406 20260501 20260619 20260925 20260928 20261009 20261026 20261225 20270101 20270204 20270205 20270208 20270209 20270210 20270301 20270405 20270406 20270430 20270609 20270915 20270928 20271011 20271025 20271224 20271231".split(" ");
+const holidays = new Set(BUILTIN);
+const loadedYears = new Set([2026, 2027]);
+
+const FIELDS = ["team","project","client","weight","spec","axis","controller"];
+const $ = id => document.getElementById(id);
+const form = $("form");
+let connected = false, data = {bookings:{}}, editing = null;
+
+const pad = n => String(n).padStart(2,"0");
+const iso = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const addDays = (d,n) => new Date(d.getFullYear(), d.getMonth(), d.getDate()+n);
+const today = () => addDays(new Date(), 0);
+const isOff = d => d.getDay()%6===0 || holidays.has(iso(d).replace(/-/g,"")) || EXTRA_CLOSED.includes(iso(d)) || !loadedYears.has(d.getFullYear());
+const store = {
+  get(k){ try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch {} }
+};
+
+async function updateHolidays(){
+  const y = new Date().getFullYear();
+  for (const year of [y, y+1]) {
+    try {
+      const r = await fetch(`https://cdn.jsdelivr.net/gh/ruyut/TaiwanCalendar/data/${year}.json`);
+      if (!r.ok) continue;
+      const list = await r.json();
+      [...holidays].filter(s => s.startsWith(String(year))).forEach(s => holidays.delete(s));
+      list.filter(x => x.isHoliday).forEach(x => holidays.add(x.date));
+      loadedYears.add(year);
+    } catch { /* 離線時用內建清單 */ }
+  }
+  render();
+}
+
+/* ===== 雲端資料 ===== */
+function setStatus(msg, warn){ $("status").textContent = msg; $("status").className = warn ? "warn" : ""; }
+
+const toB64 = s => { let bin = ""; new TextEncoder().encode(s).forEach(c => bin += String.fromCharCode(c)); return btoa(bin); };
+const fromB64 = b => new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\s/g,"")), c => c.charCodeAt(0)));
+
+function gh(path, options){
+  return fetch(`https://api.github.com/repos/${GH_OWNER}/${GH_REPO}${path}`, {cache:"no-store", ...options,
+    headers:{Accept:"application/vnd.github+json", Authorization:`Bearer ${store.get("vibToken")}`}});
+}
+
+function fail(status){
+  if (status === 401){ store.set("vibToken",""); connected = false; data = {bookings:{}}; throw new Error("通行碼錯誤或已過期，請按「重新整理」再輸入"); }
+  throw new Error(`GitHub 回應錯誤 ${status}（請確認 repo 名稱與通行碼權限）`);
+}
+
+async function load(){
+  const r = await gh(`/contents/${GH_FILE}`);
+  if (r.status === 404){ // 分辨「資料檔還沒建立」與「沒有 repo 權限」
+    const repo = await gh("");
+    if (!repo.ok) fail(repo.status);
+    return {db:{bookings:{}}};
+  }
+  if (!r.ok) fail(r.status);
+  const file = await r.json();
+  return {db:JSON.parse(fromB64(file.content)), sha:file.sha};
+}
+
+function apply(db, action, x){
+  if (x.keys.some(k => db.bookings[k]?.stamp !== x.stamp)){
+    data = db; render();
+    throw new Error("時段剛被其他人預約或更動，請關閉後重新點選");
+  }
+  x.keys.forEach(k => { if (action==="delete") delete db.bookings[k]; else db.bookings[k] = {...x.record, stamp:String(Date.now())}; });
+}
+
+async function api(action, extra){
+  if (!GH_OWNER){ // 展示模式：資料只存在本機
+    const d = JSON.parse(store.get("vibDemo") || '{"bookings":{}}');
+    if (action !== "list"){ apply(d, action, extra); store.set("vibDemo", JSON.stringify(d)); }
+    data = d;
+    return;
+  }
+  for (let i=0; i<4; i++){
+    const {db, sha} = await load();
+    if (action === "list"){ data = db; return; }
+    apply(db, action, extra);
+    const r = await gh(`/contents/${GH_FILE}`, {method:"PUT", body:JSON.stringify({
+      message:`${action} ${extra.keys[0]}`, content:toB64(JSON.stringify(db,null,2)), sha})});
+    if (r.ok){ data = db; return; }
+    if (r.status !== 409 && r.status !== 422) fail(r.status);
+    await new Promise(res => setTimeout(res, 500*(i+1))); // 別人同時存檔：重讀後再試
+  }
+  throw new Error("多人同時存檔，請稍後再按一次儲存");
+}
+
+async function refresh(){
+  if (GH_OWNER && !store.get("vibToken")){
+    const code = prompt("請輸入預約平台通行碼");
+    if (!code) return setStatus("需要通行碼，請按「重新整理」", true);
+    store.set("vibToken", code.trim());
+  }
+  try {
+    await api("list");
+    connected = true;
+    if (GH_OWNER) setStatus(`更新時間 ${new Date().toLocaleTimeString()}`);
+    else setStatus("展示模式：尚未設定 GH_OWNER，預約只存在本機", true);
+  } catch(e) { setStatus("讀取失敗：" + e.message, true); }
+  render();
+}
+
+/* ===== 畫面 ===== */
+function cell(tr, text, cls){
+  const td = tr.insertCell();
+  td.textContent = text ?? "";
+  if (cls) td.className = cls;
+  return td;
+}
+
+function render(){
+  const body = $("rows"), start = today(), end = addDays(start, OPEN_DAYS);
+  body.textContent = "";
+  $("range").textContent = `開放預約至 ${iso(end)}　｜　灰色為週末／國定假日　｜　點選時段即可預約、修改或取消`;
+  for (let i=0; i<=OPEN_DAYS; i++){
+    const d = addDays(start,i), off = isOff(d);
+    for (const t of ["AM","PM"]){
+      const key = `${iso(d)}_${t}`, b = data.bookings[key], tr = body.insertRow();
+      tr.className = off ? "off" : b ? "slot booked" : "slot";
+      if (t==="AM"){
+        cell(tr, ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][d.getDay()], "day").rowSpan = 2;
+        cell(tr, `${d.getFullYear()}/${d.getMonth()+1}/${d.getDate()}`, "day").rowSpan = 2;
+      }
+      cell(tr,t);
+      FIELDS.forEach(f => cell(tr, b?.[f], f==="spec" ? "spec" : ""));
+      if (b) tr.title = `預約人：${b.booker}`;
+      if (!off) tr.onclick = () => openForm(key);
+    }
+  }
+}
+
+function openForm(key){
+  if (!connected) return setStatus("尚未載入資料，請按「重新整理」", true);
+  const b = data.bookings[key];
+  editing = {key, stamp: b?.stamp};
+  form.reset();
+  $("err").textContent = "";
+  $("dlgTitle").textContent = `${key.replace("_"," ")}　${b ? "修改預約（原預約人：" + b.booker + "）" : "新增預約"}`;
+  form.booker.value = store.get("vibName");
+  if (b){
+    ["team","project","client","weight","spec","controller"].forEach(f => form[f].value = b[f] || "");
+    form.querySelectorAll("[name=axis]").forEach(c => c.checked = (b.axis||"").split(", ").includes(c.value));
+  }
+  $("countBox").hidden = !!b;
+  $("del").hidden = !b;
+  $("dlg").showModal();
+}
+
+function slotsFrom(key, n){
+  const [day, half] = key.split("_"), end = iso(addDays(today(), OPEN_DAYS));
+  let d = new Date(day+"T00:00"), t = half;
+  const out = [];
+  while (out.length < n){
+    if (iso(d) > end) throw new Error("超出開放預約範圍");
+    if (!isOff(d)) out.push(`${iso(d)}_${t}`);
+    if (t==="AM") t="PM"; else { t="AM"; d=addDays(d,1); }
+  }
+  return out;
+}
+
+async function save(remove){
+  const who = form.booker.value.trim();
+  try {
+    if (!who) throw new Error("請填寫預約人姓名");
+    const old = data.bookings[editing.key];
+    if (old?.stamp !== editing.stamp) { render(); throw new Error("此時段剛被其他人更動，請關閉後重新點選"); }
+    if (remove){
+      if (!confirm("確定取消此預約？")) return;
+      await api("delete", {keys:[editing.key], stamp:editing.stamp});
+    } else {
+      const rec = {booker: old ? old.booker : who, modifiedBy: who};
+      ["team","project","client","weight","spec","controller"].forEach(f => rec[f] = form[f].value.trim());
+      rec.axis = [...form.querySelectorAll("[name=axis]:checked")].map(c=>c.value).join(", ");
+      if (!rec.axis) throw new Error("請至少勾選一個 Testing Axis");
+      const keys = old ? [editing.key] : slotsFrom(editing.key, Number(form.count.value) || 1);
+      await api("save", {keys, stamp:editing.stamp, record:rec});
+    }
+    store.set("vibName", who); 
+    $("dlg").close();
+    render();
+  } catch(e) { $("err").textContent = e.message; }
+}
+
+form.onsubmit = e => { e.preventDefault(); save(false); };
+$("del").onclick = () => save(true);
+$("close").onclick = () => $("dlg").close();
+$("reload").onclick = refresh;
+
+$("export").onclick = () => {
+  const q = v => { let s = String(v ?? ""); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g,'""')}"`; };
+  const rows = [["Testing Day","Time","Team/Owner","Project","Client","System Weight","Specification","Testing Axis","Controller","Booker"]];
+  Object.keys(data.bookings).sort().forEach(k => { const b = data.bookings[k]; rows.push([...k.split("_"), ...FIELDS.map(f=>b[f]), b.booker]); });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r=>r.map(q).join(",")).join("\r\n")], {type:"text/csv"}));
+  a.download = "vib_booking.csv";
+  a.click();
+};
+
+render();
+refresh();
+updateHolidays();
+setInterval(() => { if (!$("dlg").open && connected) refresh(); }, 60000);
+</script>
+</body>
+</html>
